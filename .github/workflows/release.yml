@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+
+jobs:
+  release:
+    name: Release
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Validate tag format
+        shell: pwsh
+        run: |
+          if ('${{ github.ref_name }}' -notmatch '^v(?<semver>\d+\.\d+\.\d+)(-(?<prerelease>[A-Za-z0-9]+))?$') {
+            throw "Tag '${{ github.ref_name }}' must match v<major>.<minor>.<patch> or v<major>.<minor>.<patch>-<prerelease>."
+          }
+
+      - name: Checkout master
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Parse tag
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'
+          if ($tag -notmatch '^v(?<semver>\d+\.\d+\.\d+)(-(?<prerelease>[A-Za-z0-9]+))?$') {
+            throw 'Invalid tag format.'
+          }
+
+          $semver = $Matches['semver']
+          $productVersion = $tag.Substring(1)
+
+          "SEMVER=$semver" >> $env:GITHUB_ENV
+          "PRODUCT_VERSION=$productVersion" >> $env:GITHUB_ENV
+
+      - name: Compute version tweak
+        shell: pwsh
+        run: |
+          [xml]$props = Get-Content Directory.Build.props
+          $currentSemver = $props.Project.PropertyGroup.VersionPrefix
+          $nextTweak = [int]$props.Project.PropertyGroup.CbcatVersionTweak
+
+          if ($currentSemver -eq $env:SEMVER) {
+            $buildTweak = $nextTweak
+          }
+          else {
+            $buildTweak = 0
+          }
+
+          $newNextTweak = $buildTweak + 1
+
+          "CURRENT_SEMVER=$currentSemver" >> $env:GITHUB_ENV
+          "BUILD_TWEAK=$buildTweak" >> $env:GITHUB_ENV
+          "NEW_NEXT_TWEAK=$newNextTweak" >> $env:GITHUB_ENV
+
+      - name: Bump version in Directory.Build.props and push
+        shell: pwsh
+        run: |
+          [xml]$props = Get-Content Directory.Build.props
+          if ($props.Project.PropertyGroup.VersionPrefix -ne $env:SEMVER) {
+            $props.Project.PropertyGroup.VersionPrefix = $env:SEMVER
+          }
+          $props.Project.PropertyGroup.CbcatVersionTweak = $env:NEW_NEXT_TWEAK
+
+          $settings = New-Object System.Xml.XmlWriterSettings
+          $settings.Indent = $true
+          $settings.OmitXmlDeclaration = $true
+          $settings.NewLineChars = "`n"
+          $writer = [System.Xml.XmlWriter]::Create((Resolve-Path 'Directory.Build.props'), $settings)
+          try {
+            $props.Save($writer)
+          }
+          finally {
+            $writer.Dispose()
+          }
+
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git add Directory.Build.props
+          git commit -m "internal: bump version to $env:SEMVER tweak=$env:NEW_NEXT_TWEAK after ${{ github.ref_name }}"
+          git push origin HEAD:refs/heads/master
+
+      - name: Test
+        shell: pwsh
+        run: |
+          dotnet test tests/cbcat.Tests/cbcat.Tests.csproj -c Release
+
+      - name: Publish
+        shell: pwsh
+        run: |
+          dotnet publish src/cbcat/cbcat.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:PublishTrimmed=false `
+            -p:CbcatVersionTweak=$env:BUILD_TWEAK `
+            -p:Version=$env:PRODUCT_VERSION `
+            -p:InformationalVersion=$env:PRODUCT_VERSION `
+            --output artifacts/publish
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = git for-each-ref --format='%(contents)' "refs/tags/${{ github.ref_name }}"
+          $arguments = @(
+            'release', 'create', '${{ github.ref_name }}',
+            '--draft',
+            '--title', "cbcat $env:PRODUCT_VERSION"
+          )
+
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            $arguments += '--generate-notes'
+          }
+          else {
+            Set-Content -LiteralPath .release_notes.tmp -Value $notes -NoNewline
+            $arguments += @('--notes-file', '.release_notes.tmp')
+          }
+
+          if ('${{ github.ref_name }}' -like '*-*') {
+            $arguments += '--prerelease'
+          }
+
+          $arguments += 'artifacts/publish/cbcat.exe'
+          gh @arguments
